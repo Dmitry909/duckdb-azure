@@ -34,19 +34,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("azure_http_stats",
 	                          "Include http info from the Azure Storage in the explain analyze statement.",
 	                          LogicalType::BOOLEAN, false);
-	config.AddExtensionOption(
-	    "azure_http_logging",
-	    "Enable Azure HTTP request logging into the DuckDB HTTP log. When true (default), logging follows "
-	    "DuckDB's HTTP log settings (see enable_logging('HTTP')). Set to false to disable Azure HTTP logging.",
-	    LogicalType::BOOLEAN, true);
-	config.AddExtensionOption(
-	    "azure_http_logging_redact_query_params",
-	    "Semicolon-separated list of URL query parameter names to redact in HTTP logs. Defaults to 'sig'.",
-	    LogicalType::VARCHAR, "sig");
-	config.AddExtensionOption("azure_http_logging_redact_headers",
-	                          "Semicolon-separated list of header names to redact in HTTP logs (both request and "
-	                          "response). Defaults to 'Authorization'.",
-	                          LogicalType::VARCHAR, "Authorization");
 	config.AddExtensionOption("azure_context_caching",
 	                          "Enable/disable the caching of some context when performing queries. "
 	                          "This cache is by default enable, and will for a given connection keep a local context "
@@ -54,28 +41,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "If you suspect that the caching is causing some side effect you can try to disable it "
 	                          "by setting this option to false.",
 	                          LogicalType::BOOLEAN, true);
-	config.AddExtensionOption("azure_transport_option_type",
-	                          "Underlying adapter to use with the Azure SDK. Read more about the adapter at "
-	                          "https://github.com/Azure/azure-sdk-for-cpp/blob/main/doc/HttpTransportAdapter.md. Valid "
-	                          "values are: default, curl. On Linux both use curl and look up the system CA bundle.",
-	                          LogicalType::VARCHAR, "default");
 
 	AzureOptions default_options;
-	config.AddExtensionOption("azure_read_transfer_concurrency",
-	                          "Maximum number of threads the Azure client can use for a single parallel read. "
-	                          "If azure_read_transfer_chunk_size is less than azure_read_buffer_size then setting "
-	                          "this > 1 will allow the Azure client to do concurrent requests to fill the buffer.",
-	                          LogicalType::INTEGER, Value::INTEGER(default_options.read_transfer_concurrency));
-
-	config.AddExtensionOption("azure_read_transfer_chunk_size",
-	                          "Maximum size in bytes that the Azure client will read in a single request. "
-	                          "It is recommended that this is a factor of azure_read_buffer_size.",
-	                          LogicalType::BIGINT, Value::BIGINT(default_options.read_transfer_chunk_size));
-
-	config.AddExtensionOption("azure_read_buffer_size",
-	                          "Size of the read buffer. It is recommended that this is evenly divisible by "
-	                          "azure_read_transfer_chunk_size.",
-	                          LogicalType::UBIGINT, Value::UBIGINT(default_options.read_buffer_size));
+	config.AddExtensionOption("azure_read_buffer_size", "Size of the read buffer.", LogicalType::UBIGINT,
+	                          Value::UBIGINT(default_options.read_buffer_size));
 
 	config.AddExtensionOption("azure_write_block_size",
 	                          "Size in bytes of each block for Blob/DFS writes. "
@@ -90,6 +59,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Non-zero values make partial writes visible sooner at the cost of extra commit RPCs. "
 	                          "Does not affect the 50,000-block blob limit; increase azure_write_block_size for that.",
 	                          LogicalType::UBIGINT, Value::UBIGINT(default_options.write_staged_blocks_per_commit));
+
+	config.AddExtensionOption("azure_write_blocks_in_flight",
+	                          "Blocks of one blob write staged at the same time, on the async threads; 1 stages each "
+	                          "block from the write that fills it.",
+	                          LogicalType::UBIGINT, Value::UBIGINT(default_options.write_blocks_in_flight));
 
 	auto *http_proxy = std::getenv("HTTP_PROXY");
 	Value default_http_value = http_proxy ? Value(http_proxy) : Value(nullptr);

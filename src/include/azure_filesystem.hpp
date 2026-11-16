@@ -5,6 +5,7 @@
 #include "duckdb/common/file_lookup_info.hpp"
 #include "duckdb/main/context.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/mutex.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/logging/file_system_logger.hpp"
 #include "duckdb/main/client_context_state.hpp"
@@ -23,11 +24,10 @@ struct AzureOptions {
 	static const idx_t WRITE_BLOCK_SIZE_DEFAULT = (idx_t)8 * 1024 * 1024;
 	static const idx_t WRITE_BLOCK_SIZE_MAX = (idx_t)4000 * 1024 * 1024;
 
-	int32_t read_transfer_concurrency = 5;
-	int64_t read_transfer_chunk_size = (int64_t)8 * 1024 * 1024;
 	idx_t read_buffer_size = (idx_t)8 * 1024 * 1024;
 	idx_t write_block_size = WRITE_BLOCK_SIZE_DEFAULT;
 	idx_t write_staged_blocks_per_commit = 0;
+	idx_t write_blocks_in_flight = 20;
 };
 
 class AzureContextState : public ClientContextState {
@@ -63,11 +63,49 @@ public:
 	string cache_key;
 };
 
+//! The client a handle's requests go through. A request refused with 403 is sent once more through a client made
+//! from the secret as it is now, which then replaces the handle's: credentials that expired may have been replaced
+//! since the handle opened
+template <class CLIENT>
+class AzureHandleClient {
+public:
+	explicit AzureHandleClient(CLIENT client_p) : client(make_shared_ptr<const CLIENT>(std::move(client_p))) {
+	}
+
+	shared_ptr<const CLIENT> Get() {
+		annotated_lock_guard<annotated_mutex> guard(lock);
+		return client;
+	}
+
+	//! Sends [request] through the client, and through [current]() after a 403
+	template <class REQUEST, class CURRENT>
+	auto Send(REQUEST &&request, CURRENT &&current) -> decltype(request(std::declval<const CLIENT &>())) {
+		try {
+			return request(*Get());
+		} catch (const Azure::Storage::StorageException &e) {
+			if (e.StatusCode != Azure::Core::Http::HttpStatusCode::Forbidden) {
+				throw;
+			}
+		}
+		auto fresh = make_shared_ptr<const CLIENT>(current());
+		{
+			annotated_lock_guard<annotated_mutex> guard(lock);
+			client = fresh;
+		}
+		return request(*fresh);
+	}
+
+private:
+	annotated_mutex lock;
+	shared_ptr<const CLIENT> client DUCKDB_GUARDED_BY(lock);
+};
+
 class AzureStorageFileSystem;
 
 class AzureFileHandle : public FileHandle {
 public:
 	virtual bool PostConstruct();
+	virtual void Abort();
 
 	bool IsRemoteLoaded() {
 		return is_remote_loaded;
@@ -83,6 +121,7 @@ protected:
 
 public:
 	FileOpenFlags flags;
+	bool aborted = false;
 
 	// File info
 	bool is_remote_loaded;
@@ -110,6 +149,9 @@ public:
 
 	void Read(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override;
 	int64_t Read(FileHandle &handle, void *buffer, int64_t nr_bytes) override;
+	void ReadScattered(FileHandle &handle, std::span<const FileReadTarget> targets, idx_t location) override;
+	void ReadStreamed(FileHandle &handle, std::span<const FileReadTarget> targets, idx_t location,
+	                  FileReadProgress &progress) override;
 	bool CanSeek() override {
 		return true;
 	}
@@ -124,6 +166,7 @@ public:
 	string GetVersionTag(FileHandle &handle) override;
 	void Seek(FileHandle &handle, idx_t location) override;
 	idx_t SeekPosition(FileHandle &handle) override;
+	void AbortFileWrite(FileHandle &handle) override;
 
 	bool LoadFileInfo(AzureFileHandle &handle);
 
@@ -140,7 +183,10 @@ protected:
 
 	virtual duckdb::unique_ptr<AzureFileHandle> CreateHandle(const OpenFileInfo &info, FileOpenFlags flags,
 	                                                         Context &context) = 0;
-	virtual void ReadRange(AzureFileHandle &handle, idx_t file_offset, char *buffer_out, idx_t buffer_out_len) = 0;
+	//! GETs exactly the bytes [targets] take at [file_offset], into them in order; a target without data skips its
+	//! bytes. [progress], when given, is told of the targets filled as the bytes arrive
+	virtual void ReadRange(AzureFileHandle &handle, idx_t file_offset, std::span<const FileReadTarget> targets,
+	                       optional_ptr<FileReadProgress> progress) = 0;
 
 	virtual const string &GetContextPrefix() const = 0;
 	shared_ptr<AzureContextState> GetOrCreateStorageContext(Context &context, const string &path,
@@ -155,8 +201,8 @@ protected:
 	static bool WantsExclusiveCreate(const FileOpenFlags &flags);
 	// Whether a conditional create (If-None-Match: *) failed because the path already exists
 	static bool IsAlreadyExists(const Azure::Storage::StorageException &e);
-	// An exclusive create stores a fresh token under this metadata key. If the SDK retries a create whose answer was
-	// lost, the retry fails with "already exists"; the token tells our own earlier create apart from another
+	// An exclusive create stores a fresh token under this metadata key. If DuckDB's HTTP layer retries a create whose
+	// answer was lost, the retry fails with "already exists"; the token tells our own earlier create apart from another
 	// creator's.
 	static const string EXCLUSIVE_CREATE_TOKEN_KEY;
 	static string NewExclusiveCreateToken();
