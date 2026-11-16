@@ -7,10 +7,10 @@ SQL never sets NULL_IF_EXISTS (unity_catalog does, from C++, to backfill Delta c
 (open_driver.cpp) is built against the libduckdb.so next to the extension and opens files through DuckDB's file
 system. Both file systems run against an in-process mock over plain HTTP: abfss:// (DFS: Create, Append, Flush) and
 az:// (Blob: Put Block, Put Block List), plus Get Properties and Download. The mock can lose the answer to a
-successful create, as a dropped connection or a 500, so that the SDK retries it. With --azurite, the az:// cases
-also run against Azurite. Cases: a missing file, an existing file, EXCLUSIVE_CREATE without NULL_IF_EXISTS, a
-retried create, and several concurrent creators of one file. Needs the Python standard library and a C++
-compiler ($CXX, else the one in the build's CMakeCache.txt, else c++).
+successful create, as a dropped connection or a 500, so that DuckDB's HTTP layer retries it. With --azurite, the
+az:// cases also run against Azurite. Cases: a missing file, an existing file, EXCLUSIVE_CREATE without
+NULL_IF_EXISTS, a retried create, and several concurrent creators of one file. Needs the Python standard library
+and a C++ compiler ($CXX, else the one in the build's CMakeCache.txt, else c++).
 """
 
 import base64
@@ -50,15 +50,6 @@ STORE = Store()
 
 class Mock(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-
-    def handle_expect_100(self):
-        # The SDK sends Expect: 100-continue on every PUT. With an empty body, answer with the final status only:
-        # when a "100 Continue" and an error answer arrive in one read, azure-core's curl transport reads the error
-        # body at a wrong offset and the open fails with a JSON parse error (an SDK bug; whether Azure triggers it
-        # is unknown). With a body, the SDK waits for the 100 before it sends the body.
-        if int(self.headers.get("Content-Length") or 0) == 0:
-            return True
-        return super().handle_expect_100()
 
     def log_message(self, *args):
         if os.environ.get("MOCK_LOG"):
@@ -102,7 +93,7 @@ class Mock(http.server.BaseHTTPRequestHandler):
         """The answer to a successful create; it may be lost, as configured in STORE.lose_answer."""
         how = STORE.lose_answer.pop(path, None)
         if how == "drop":
-            self.close_connection = True  # no answer at all: the SDK sees a transport error and retries
+            self.close_connection = True  # no answer at all: DuckDB's HTTP layer sees a transport error and retries
             return
         if how == "500":
             return self.reply(500, error="OperationTimedOut", xml=xml)
@@ -231,10 +222,7 @@ class Runner:
     def __init__(self, driver, extension, connection_string, tmp):
         self.driver, self.extension = driver, extension
         self.setup = pathlib.Path(tmp) / f"setup-{uuid.uuid4().hex[:8]}.sql"
-        self.setup.write_text(
-            "SET azure_transport_option_type = 'curl';\n"
-            f"CREATE SECRET s (TYPE azure, CONNECTION_STRING '{connection_string}');\n"
-        )
+        self.setup.write_text(f"CREATE SECRET s (TYPE azure, CONNECTION_STRING '{connection_string}');\n")
 
     def __call__(self, *args):
         proc = subprocess.run(
@@ -288,7 +276,8 @@ def cases(run, base, mock):
     )
     check("exclusive: content unchanged", run("cat", base + "excl.json"), "size=3 content=one")
 
-    # the answer to a successful create is lost and the SDK retries: the retry's "already exists" is our own create
+    # the answer to a successful create is lost and DuckDB's HTTP layer retries: the retry's "already exists" is our
+    # own create
     if mock:
         for how in ("drop", "500"):
             name = f"retried-{how}.json"

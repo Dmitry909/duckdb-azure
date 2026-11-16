@@ -185,7 +185,6 @@ GLOBS += [
 
 SETUP = """.output {devnull}
 LOAD '{extension}';
-SET azure_transport_option_type = 'curl';
 CREATE SECRET s (TYPE azure, CONNECTION_STRING '{connection_string}');
 .output
 """

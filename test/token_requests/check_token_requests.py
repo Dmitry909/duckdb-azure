@@ -23,7 +23,7 @@ import urllib.parse
 SETUP = """
 .output /dev/null
 LOAD '{extension}';
-SET azure_transport_option_type = 'curl';
+SET ca_cert_file = '{cert}';
 CREATE SECRET mi (TYPE azure, PROVIDER managed_identity, ACCOUNT_NAME 'acct', ENDPOINT 'localhost:{port}');
 .output
 """
@@ -357,7 +357,7 @@ def main(shell, extension):
     tls.load_cert_chain(cert, key)
     blob_port = serve(Blob, tls)
     imds_port = serve(Imds)
-    env = dict(os.environ, AZURE_POD_IDENTITY_AUTHORITY_HOST=f"http://127.0.0.1:{imds_port}", CURL_CA_INFO=cert)
+    env = dict(os.environ, AZURE_POD_IDENTITY_AUTHORITY_HOST=f"http://127.0.0.1:{imds_port}")
     # A proxy, or another managed identity source (App Service, Arc, Cloud Shell), would bypass the fakes
     for name in IGNORED_ENV:
         env.pop(name, None)
@@ -369,7 +369,9 @@ def main(shell, extension):
     for case in CASES:
         Imds.requests, Imds.throttle, Imds.resources = 0, case.get("throttle", 0), []
         Imds.answer = case.get("answer", {})
-        sql = SETUP.format(extension=extension, port=blob_port) + case["sql"].replace("{port}", str(blob_port))
+        sql = SETUP.format(extension=extension, port=blob_port, cert=cert) + case["sql"].replace(
+            "{port}", str(blob_port)
+        )
         try:
             run = subprocess.run(
                 # -no-agent: a failed run through a pipe would otherwise end with a hint on stderr
