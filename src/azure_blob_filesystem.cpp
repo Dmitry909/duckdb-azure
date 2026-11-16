@@ -1,5 +1,6 @@
 #include "azure_blob_filesystem.hpp"
 
+#include "azure_duckdb_transport.hpp"
 #include "azure_http_state.hpp"
 #include "azure_storage_account_client.hpp"
 #include "duckdb/common/exception.hpp"
@@ -174,146 +175,113 @@ AzureBlobContextState::GetBlobContainerClient(const std::string &blobContainerNa
 	return service_client.GetBlobContainerClient(blobContainerName);
 }
 
-//////// AzureBlobStorageFileHandle ////////
-static ErrorData StagingError(const IOException &error) {
-	return ErrorData(error, std::make_exception_ptr(error));
-}
+//////// AzureWriteBlock ////////
+namespace {
 
-class AzureStageBlockTask : public Task {
+class CopiedBytes final : public FileWriteHold {
 public:
-	AzureStageBlockTask(AzureBlobStorageFileHandle &handle_p, string block_id_p, BufferHandle data_p, idx_t size_p)
-	    : handle(handle_p), block_id(std::move(block_id_p)), data(std::move(data_p)), size(size_p) {
+	explicit CopiedBytes(AllocatedData data_p) : data(std::move(data_p)) {
 	}
 
-	~AzureStageBlockTask() override {
-		if (!ran) {
-			handle.FinishStaging(
-			    StagingError(IOException("a block of '%s' was dropped before it was staged", handle.path)));
-		}
-	}
-
-	TaskExecutionResult Execute(TaskExecutionMode mode) override {
-		ran = true;
-		handle.StageBlock(block_id, data.Ptr(), size);
-		data.Destroy();
-		return TaskExecutionResult::TASK_FINISHED;
-	}
-
-	string TaskType() const override {
-		return "AzureStageBlockTask";
-	}
-
-private:
-	AzureBlobStorageFileHandle &handle;
-	string block_id;
-	BufferHandle data;
-	idx_t size;
-	bool ran = false;
+	AllocatedData data;
 };
 
+} // namespace
+
+void AzureWriteBlock::Hold(const_data_ptr_t data, idx_t count, unique_ptr<FileWriteHold> hold) {
+	pieces.push_back({data, count});
+	holds.push_back(std::move(hold));
+	size += count;
+	room = 0;
+}
+
+idx_t AzureWriteBlock::Copy(Allocator &allocator, idx_t block_size, const_data_ptr_t data, idx_t count) {
+	if (room == 0) {
+		D_ASSERT(size < block_size);
+		room = block_size - size;
+		auto buffer = make_uniq<CopiedBytes>(allocator.Allocate(room));
+		tail = buffer->data.get();
+		pieces.push_back({tail, 0});
+		holds.push_back(std::move(buffer));
+	}
+	const auto copied = MinValue(count, room);
+	memcpy(tail, data, copied);
+	tail += copied;
+	room -= copied;
+	pieces.back().size += copied;
+	size += copied;
+	return copied;
+}
+
+//////// AzureBlobStorageFileHandle ////////
 AzureBlobStorageFileHandle::AzureBlobStorageFileHandle(AzureBlobStorageFileSystem &fs, const OpenFileInfo &info,
                                                        FileOpenFlags flags, const AzureOptions &opts,
                                                        Azure::Storage::Blobs::BlockBlobClient blob_client_p,
-                                                       optional_ptr<DatabaseInstance> db_p)
+                                                       DatabaseInstance &db_p)
     : AzureFileHandle(fs, info, flags, FileType::FILE_TYPE_INVALID, opts), db(db_p),
-      blob_client(make_shared_ptr<const Azure::Storage::Blobs::BlockBlobClient>(std::move(blob_client_p))) {
+      blob_client(std::move(blob_client_p)) {
 }
 
-shared_ptr<const Azure::Storage::Blobs::BlockBlobClient> AzureBlobStorageFileHandle::BlobClient() {
-	annotated_lock_guard<annotated_mutex> guard(blob_client_lock);
-	return blob_client;
-}
-
-void AzureBlobStorageFileHandle::SetBlobClient(Azure::Storage::Blobs::BlockBlobClient client) {
-	annotated_lock_guard<annotated_mutex> guard(blob_client_lock);
-	blob_client = make_shared_ptr<const Azure::Storage::Blobs::BlockBlobClient>(std::move(client));
+Azure::Storage::Blobs::BlockBlobClient AzureBlobStorageFileHandle::CurrentBlobClient() {
+	return file_system.Cast<AzureBlobStorageFileSystem>().ConnectBlob(db, path);
 }
 
 AzureBlobStorageFileHandle::~AzureBlobStorageFileHandle() {
-	AwaitStagingNoThrow();
+	staging.reset();
 }
 
-void AzureBlobStorageFileHandle::StageBlock(const string &block_id, const_data_ptr_t data, idx_t size) noexcept {
-	ErrorData error;
+void AzureBlobStorageFileHandle::PutBlock(const string &block_id, std::span<const HTTPBodyPiece> body) {
+	Send([&](const Azure::Storage::Blobs::BlockBlobClient &client) {
+		AzureWriteBodyStream body_stream(body);
+		client.StageBlock(block_id, body_stream, Azure::Storage::Blobs::StageBlockOptions(),
+		                  staging_context.WithValue(AzureWriteBodyKey(), &body_stream));
+	});
+}
+
+void AzureBlobStorageFileHandle::StageBlock(const string &block_id, std::span<const HTTPBodyPiece> body) {
 	try {
-		auto body_stream = Azure::Core::IO::MemoryBodyStream(data, size);
-		BlobClient()->StageBlock(block_id, body_stream, Azure::Storage::Blobs::StageBlockOptions(), staging_context);
+		PutBlock(block_id, body);
 	} catch (const Azure::Storage::StorageException &e) {
-		error = StagingError(
-		    IOException("AzureBlobStorageFileSystem staging a block of '%s' failed with %s Reason Phrase: %s", path,
-		                e.ErrorCode, e.ReasonPhrase));
-	} catch (const Exception &e) {
-		error = ErrorData(e);
+		throw IOException("AzureBlobStorageFileSystem staging a block of '%s' failed with %s Reason Phrase: %s", path,
+		                  e.ErrorCode, e.ReasonPhrase);
+	} catch (const Exception &) {
+		throw;
 	} catch (const std::exception &e) {
-		error =
-		    StagingError(IOException("AzureBlobStorageFileSystem staging a block of '%s' failed: %s", path, e.what()));
-	}
-	FinishStaging(std::move(error));
-}
-
-void AzureBlobStorageFileHandle::FinishStaging(ErrorData error) noexcept {
-	annotated_lock_guard<annotated_mutex> guard(staging_lock);
-	if (error.HasError() && !staging_error.HasError()) {
-		staging_error = std::move(error);
-	}
-	D_ASSERT(blocks_in_flight > 0);
-	blocks_in_flight--;
-}
-
-void AzureBlobStorageFileHandle::AwaitStaging(idx_t limit) {
-	ErrorData error;
-	{
-		annotated_unique_lock<annotated_mutex> guard(staging_lock);
-		auto ready = [&]() DUCKDB_NO_THREAD_SAFETY_ANALYSIS {
-			return blocks_in_flight <= limit;
-		};
-		if (!ready()) {
-			TaskScheduler::BlockingScope blocking;
-			staging_lock.Await(absl::Condition(&ready));
-		}
-		if (staging_error.HasError()) {
-			error = staging_error;
-		}
-	}
-	if (error.HasError()) {
-		error.Throw();
-	}
-}
-
-void AzureBlobStorageFileHandle::AwaitStagingNoThrow() noexcept {
-	annotated_unique_lock<annotated_mutex> guard(staging_lock);
-	auto idle = [&]() DUCKDB_NO_THREAD_SAFETY_ANALYSIS {
-		return blocks_in_flight == 0;
-	};
-	if (!idle()) {
-		TaskScheduler::BlockingScope blocking;
-		staging_lock.Await(absl::Condition(&idle));
+		throw IOException("AzureBlobStorageFileSystem staging a block of '%s' failed: %s", path, e.what());
 	}
 }
 
 void AzureBlobStorageFileHandle::StageWriteBuffer() {
-	if (write_buffer_offset == 0) {
+	if (write_block.Size() == 0) {
 		return;
 	}
 	auto block_id = MakeBlockId(static_cast<uint32_t>(committed_block_count) + staged_block_count);
-	if (options.write_blocks_in_flight <= 1 || TaskScheduler::GetScheduler(*db).NumberOfAsyncThreads() == 0) {
-		auto body_stream = Azure::Core::IO::MemoryBodyStream(write_buffer.Ptr(), write_buffer_offset);
-		BlobClient()->StageBlock(block_id, body_stream); // throws on error
+	if (options.write_blocks_in_flight <= 1) {
+		PutBlock(block_id, write_block.Pieces());
 		staged_block_count++;
-		write_buffer_offset = 0;
+		write_block = AzureWriteBlock();
 		return;
 	}
-	AwaitStaging(options.write_blocks_in_flight - 1);
-	{
-		annotated_lock_guard<annotated_mutex> guard(staging_lock);
-		blocks_in_flight++;
+	if (!staging) {
+		staging = make_uniq<TaskExecutor>(TaskScheduler::GetScheduler(db), TaskSchedulerType::ASYNC);
+	}
+	if (staging->HasError()) {
+		staging->ThrowError();
 	}
 	staged_block_count++;
-	auto task =
-	    make_shared_ptr<AzureStageBlockTask>(*this, std::move(block_id), std::move(write_buffer), write_buffer_offset);
-	write_buffer_offset = 0;
-	auto &scheduler = TaskScheduler::GetScheduler(*db);
-	scheduler.ScheduleTask(scheduler.GetDatabaseProducer(), std::move(task), TaskSchedulerType::ASYNC);
+	staging->ScheduleTask([this, block_id = std::move(block_id),
+	                       block = std::exchange(write_block, {})]() mutable { StageBlock(block_id, block.Pieces()); },
+	                      "AzureStageBlockTask", options.write_blocks_in_flight);
+}
+
+void AzureBlobStorageFileHandle::StageIfFull() {
+	if (write_block.Size() < options.write_block_size) {
+		return;
+	}
+	StageWriteBuffer();
+	if (options.write_staged_blocks_per_commit > 0 && staged_block_count >= options.write_staged_blocks_per_commit) {
+		Sync();
+	}
 }
 
 void AzureBlobStorageFileHandle::Sync() {
@@ -325,7 +293,9 @@ void AzureBlobStorageFileHandle::Sync() {
 	}
 	try {
 		StageWriteBuffer();
-		AwaitStaging(0);
+		if (staging) {
+			staging->WorkOnTasks();
+		}
 		if (staged_block_count == 0) {
 			return;
 		}
@@ -335,7 +305,8 @@ void AzureBlobStorageFileHandle::Sync() {
 		for (uint32_t i = 0; i < total; i++) {
 			all_ids.push_back(MakeBlockId(i));
 		}
-		auto res = BlobClient()->CommitBlockList(all_ids);
+		auto res =
+		    Send([&](const Azure::Storage::Blobs::BlockBlobClient &client) { return client.CommitBlockList(all_ids); });
 		last_modified = AzureBlobStorageFileSystem::ToTimestamp(res.Value.LastModified);
 		etag = AzureBlobStorageFileSystem::StripETagQuotes(res.Value.ETag.ToString());
 		committed_block_count += staged_block_count;
@@ -360,9 +331,10 @@ void AzureBlobStorageFileHandle::Abort() {
 	}
 	AzureFileHandle::Abort();
 	staging_context.Cancel();
-	AwaitStagingNoThrow();
-	write_buffer.Destroy();
-	write_buffer_offset = 0;
+	if (staging) {
+		staging->CancelAndDrain();
+	}
+	write_block = AzureWriteBlock();
 }
 
 //////// AzureBlobStorageFileSystem ////////
@@ -387,7 +359,7 @@ unique_ptr<AzureFileHandle> AzureBlobStorageFileSystem::CreateHandle(const OpenF
 	auto blob_client = container.GetBlockBlobClient(parsed_url.path);
 
 	auto handle = make_uniq<AzureBlobStorageFileHandle>(*this, info, flags, storage_context->options,
-	                                                    std::move(blob_client), FileOpener::TryGetDatabase(opener));
+	                                                    std::move(blob_client), *FileOpener::TryGetDatabase(opener));
 	if (!handle->PostConstruct()) {
 		return nullptr;
 	}
@@ -709,63 +681,56 @@ void AzureBlobStorageFileSystem::RemoveDirectory(const string &directory, option
 	DeleteBlobs(container, names);
 }
 
-void AzureBlobStorageFileSystem::ReadRange(AzureFileHandle &handle, idx_t file_offset, char *buffer_out,
-                                           idx_t buffer_out_len) {
+void AzureBlobStorageFileSystem::ReadRange(AzureFileHandle &handle, idx_t file_offset,
+                                           std::span<const FileReadTarget> targets,
+                                           optional_ptr<FileReadProgress> progress) {
 	auto &afh = handle.Cast<AzureBlobStorageFileHandle>();
+	FileReadTargetWriter sink(targets, progress);
+	const auto buffer_out_len = sink.Capacity();
 	if (buffer_out_len == 0) {
 		return;
 	}
 
-	// Transport failures are retried below (duckdb retry + SDK RetryPolicy);
+	// Transport failures are retried below (duckdb retry);
 	// a delivered-but-short body is deterministic, so it fails immediately.
-	idx_t total_read = 0;
-	for (bool reconnected = false;; reconnected = true) {
-		try {
-			Azure::Core::Http::HttpRange range;
-			range.Offset = (int64_t)file_offset;
-			range.Length = (int64_t)buffer_out_len;
-			Azure::Storage::Blobs::DownloadBlobOptions options;
-			options.Range = range;
-			if (!afh.etag.empty()) {
-				options.AccessConditions.IfMatch = Azure::ETag("\"" + afh.etag + "\"");
-			}
-			auto res = afh.BlobClient()->Download(options);
-			auto &stream = *res.Value.BodyStream;
-			while (total_read < buffer_out_len) {
-				auto read_now = stream.Read((uint8_t *)buffer_out + total_read, buffer_out_len - total_read);
-				if (read_now == 0) {
-					break;
-				}
-				total_read += read_now;
-			}
-			break;
-		} catch (const Azure::Storage::StorageException &e) {
-			if (e.StatusCode == Azure::Core::Http::HttpStatusCode::PreconditionFailed) {
-				throw IOException(
-				    "AzureBlobStorageFileSystem Read to '%s' failed: the blob changed after it was opened, its "
-				    "ETag is no longer %s",
-				    afh.path, afh.etag);
-			}
-			// A secret replaced since the handle opened, for one whose credentials expired, signs the retry
-			if (!reconnected && e.StatusCode == Azure::Core::Http::HttpStatusCode::Forbidden) {
-				DatabaseFileOpener opener(*afh.Database());
-				auto parsed_url = ParseUrl(afh.path);
-				auto context = GetOrCreateStorageContext(&opener, afh.path, parsed_url);
-				afh.SetBlobClient(context->As<AzureBlobContextState>()
-				                      .GetBlobContainerClient(parsed_url.container)
-				                      .GetBlockBlobClient(parsed_url.path));
-				continue;
-			}
-			throw IOException("AzureBlobStorageFileSystem Read to '%s' failed with %s Reason Phrase: %s", afh.path,
-			                  e.ErrorCode, e.ReasonPhrase);
-		} catch (const Azure::Core::RequestFailedException &e) {
-			throw IOException("AzureBlobStorageFileSystem Read to '%s' failed: %s", afh.path, e.what());
+	try {
+		Azure::Core::Http::HttpRange range;
+		range.Offset = (int64_t)file_offset;
+		range.Length = (int64_t)buffer_out_len;
+		Azure::Storage::Blobs::DownloadBlobOptions options;
+		options.Range = range;
+		if (!afh.etag.empty()) {
+			options.AccessConditions.IfMatch = Azure::ETag("\"" + afh.etag + "\"");
 		}
+		afh.Send([&](const Azure::Storage::Blobs::BlockBlobClient &client) {
+			client.Download(options, Azure::Core::Context().WithValue(AzureReadTargetsKey(), &sink));
+		});
+	} catch (const Azure::Storage::StorageException &e) {
+		if (e.StatusCode == Azure::Core::Http::HttpStatusCode::PreconditionFailed) {
+			throw IOException(
+			    "AzureBlobStorageFileSystem Read to '%s' failed: the blob changed after it was opened, its "
+			    "ETag is no longer %s",
+			    afh.path, afh.etag);
+		}
+		throw IOException("AzureBlobStorageFileSystem Read to '%s' failed with %s Reason Phrase: %s", afh.path,
+		                  e.ErrorCode, e.ReasonPhrase);
+	} catch (const Azure::Core::RequestFailedException &e) {
+		throw IOException("AzureBlobStorageFileSystem Read to '%s' failed: %s", afh.path, e.what());
 	}
-	if (total_read < buffer_out_len) {
+	if (sink.Written() < buffer_out_len) {
 		throw IOException("AzureBlobStorageFileSystem Read to '%s' returned %llu of %llu requested bytes", afh.path,
-		                  (uint64_t)total_read, (uint64_t)buffer_out_len);
+		                  (uint64_t)sink.Written(), (uint64_t)buffer_out_len);
 	}
+}
+
+Azure::Storage::Blobs::BlockBlobClient AzureBlobStorageFileSystem::ConnectBlob(DatabaseInstance &db,
+                                                                               const string &path) {
+	DatabaseFileOpener opener(db);
+	const auto parsed_url = ParseUrl(path);
+	return GetOrCreateStorageContext(&opener, path, parsed_url)
+	    ->As<AzureBlobContextState>()
+	    .GetBlobContainerClient(parsed_url.container)
+	    .GetBlockBlobClient(parsed_url.path);
 }
 
 shared_ptr<AzureContextState> AzureBlobStorageFileSystem::CreateStorageContext(optional_ptr<FileOpener> opener,
@@ -783,10 +748,18 @@ int64_t AzureBlobStorageFileSystem::Write(FileHandle &handle, void *buffer, int6
 	return nr_bytes;
 }
 
-// Write pipeline: data accumulates in write_buffer; full blocks are StageBlock'd to Azure;
-// on Sync/Close, all staged blocks are committed via CommitBlockList.
 void AzureBlobStorageFileSystem::Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) {
 	D_ASSERT(nr_bytes >= 0);
+	WriteAt(handle, static_cast<const_data_ptr_t>(buffer), static_cast<idx_t>(nr_bytes), location, nullptr);
+}
+
+void AzureBlobStorageFileSystem::WriteHeld(FileHandle &handle, data_ptr_t buffer, idx_t nr_bytes, idx_t location,
+                                           uint32_t crc32c, unique_ptr<FileWriteHold> hold) {
+	WriteAt(handle, buffer, nr_bytes, location, std::move(hold));
+}
+
+void AzureBlobStorageFileSystem::WriteAt(FileHandle &handle, const_data_ptr_t data, idx_t size, idx_t location,
+                                         unique_ptr<FileWriteHold> hold) {
 	auto &afh = handle.Cast<AzureBlobStorageFileHandle>();
 
 	if (!(afh.flags.OpenForWriting() || afh.flags.OpenForAppending())) {
@@ -798,34 +771,20 @@ void AzureBlobStorageFileSystem::Write(FileHandle &handle, void *buffer, int64_t
 
 	D_ASSERT(location == afh.file_offset);
 
-	const idx_t block_size = afh.options.write_block_size;
-	auto *src = static_cast<const uint8_t *>(buffer);
-	idx_t remaining = static_cast<idx_t>(nr_bytes);
-
-	while (remaining > 0) {
-		if (!afh.write_buffer.IsValid()) {
-			afh.write_buffer =
-			    BufferManager::GetBufferManager(*afh.Database()).Allocate(MemoryTag::EXTENSION, block_size);
-		}
-		idx_t space = block_size - afh.write_buffer_offset;
-		idx_t to_copy = MinValue<idx_t>(space, remaining);
-		memcpy(afh.write_buffer.GetDataMutable() + afh.write_buffer_offset, src, to_copy);
-		afh.write_buffer_offset += to_copy;
-		src += to_copy;
-		remaining -= to_copy;
-
-		if (afh.write_buffer_offset == block_size) {
-			afh.StageWriteBuffer();
-			if (afh.options.write_staged_blocks_per_commit > 0 &&
-			    afh.staged_block_count >= afh.options.write_staged_blocks_per_commit) {
-				afh.Sync();
-			}
+	if (hold) {
+		afh.write_block.Hold(data, size, std::move(hold));
+		afh.StageIfFull();
+	} else {
+		auto &allocator = BufferManager::GetBufferManager(afh.Database()).GetBufferAllocator();
+		for (idx_t done = 0; done < size;) {
+			done += afh.write_block.Copy(allocator, afh.options.write_block_size, data + done, size - done);
+			afh.StageIfFull();
 		}
 	}
 
-	afh.file_offset += nr_bytes;
-	afh.length += nr_bytes;
-	DUCKDB_LOG_FILE_SYSTEM_WRITE(handle, nr_bytes, afh.file_offset);
+	afh.file_offset += size;
+	afh.length += size;
+	DUCKDB_LOG_FILE_SYSTEM_WRITE(handle, size, afh.file_offset);
 }
 
 void AzureBlobStorageFileSystem::FileSync(FileHandle &handle) {

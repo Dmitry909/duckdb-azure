@@ -3,17 +3,39 @@
 #include "azure_filesystem.hpp"
 #include "azure_parsed_url.hpp"
 #include "duckdb.hpp"
+#include "duckdb/common/allocator.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/unique_ptr.hpp"
-#include "duckdb/storage/buffer/buffer_handle.hpp"
+#include "duckdb/main/http/http_util.hpp"
+#include "duckdb/parallel/task_executor.hpp"
 
 #include <azure/core/context.hpp>
 #include <azure/storage/blobs/blob_client.hpp>
 #include <azure/storage/blobs/blob_service_client.hpp>
 #include <azure/storage/blobs/block_blob_client.hpp>
+#include <span>
 #include <string>
 
 namespace duckdb {
+
+class AzureWriteBlock {
+public:
+	void Hold(const_data_ptr_t data, idx_t count, unique_ptr<FileWriteHold> hold);
+	idx_t Copy(Allocator &allocator, idx_t block_size, const_data_ptr_t data, idx_t count);
+	idx_t Size() const {
+		return size;
+	}
+	std::span<const HTTPBodyPiece> Pieces() const {
+		return pieces;
+	}
+
+private:
+	vector<HTTPBodyPiece> pieces;
+	vector<unique_ptr<FileWriteHold>> holds;
+	data_ptr_t tail = nullptr;
+	idx_t room = 0;
+	idx_t size = 0;
+};
 
 class AzureBlobContextState : public AzureContextState {
 public:
@@ -31,39 +53,42 @@ class AzureBlobStorageFileHandle : public AzureFileHandle {
 public:
 	AzureBlobStorageFileHandle(AzureBlobStorageFileSystem &fs, const OpenFileInfo &info, FileOpenFlags flags,
 	                           const AzureOptions &options, Azure::Storage::Blobs::BlockBlobClient blob_client,
-	                           optional_ptr<DatabaseInstance> db);
+	                           DatabaseInstance &db);
 	~AzureBlobStorageFileHandle() override;
 
 	void StageWriteBuffer();
+	void StageIfFull();
 	void Sync();
 	void Close() override;
 	void Abort() override;
-	void StageBlock(const string &block_id, const_data_ptr_t data, idx_t size) noexcept;
-	void FinishStaging(ErrorData error) noexcept;
-	//! The client requests go through: the one the handle was opened with, or one SetBlobClient installed since
-	shared_ptr<const Azure::Storage::Blobs::BlockBlobClient> BlobClient();
-	void SetBlobClient(Azure::Storage::Blobs::BlockBlobClient client);
-	optional_ptr<DatabaseInstance> Database() const {
+	shared_ptr<const Azure::Storage::Blobs::BlockBlobClient> BlobClient() {
+		return blob_client.Get();
+	}
+	//! Sends [request] through the blob's client, and after a 403 through one of the secret as it is now
+	template <class REQUEST>
+	auto Send(REQUEST &&request) {
+		return blob_client.Send(request, [this] { return CurrentBlobClient(); });
+	}
+	DatabaseInstance &Database() const {
 		return db;
 	}
 
 public:
 	size_t committed_block_count = 0; // maintain position while open; only used if Sync() called before Close()
 	uint32_t staged_block_count = 0;
-	BufferHandle write_buffer;
-	idx_t write_buffer_offset = 0;
+	AzureWriteBlock write_block;
 
 private:
-	void AwaitStaging(idx_t limit);
-	void AwaitStagingNoThrow() noexcept;
+	void PutBlock(const string &block_id, std::span<const HTTPBodyPiece> body);
+	//! Stages a block on behalf of a background task, whose executor keeps the first error for the writer
+	void StageBlock(const string &block_id, std::span<const HTTPBodyPiece> body);
+	Azure::Storage::Blobs::BlockBlobClient CurrentBlobClient();
 
-	optional_ptr<DatabaseInstance> db;
+	DatabaseInstance &db;
 	Azure::Core::Context staging_context;
-	annotated_mutex blob_client_lock;
-	shared_ptr<const Azure::Storage::Blobs::BlockBlobClient> blob_client DUCKDB_GUARDED_BY(blob_client_lock);
-	annotated_mutex staging_lock;
-	idx_t blocks_in_flight DUCKDB_GUARDED_BY(staging_lock) = 0;
-	ErrorData staging_error DUCKDB_GUARDED_BY(staging_lock);
+	AzureHandleClient<Azure::Storage::Blobs::BlockBlobClient> blob_client;
+	//! Stages blocks in the background, at most write_blocks_in_flight at once; made by the first of them
+	unique_ptr<TaskExecutor> staging;
 };
 
 class AzureBlobStorageFileSystem : public AzureStorageFileSystem {
@@ -95,12 +120,16 @@ public:
 	void LoadRemoteFileInfo(AzureFileHandle &handle) override;
 	int64_t Write(FileHandle &handle, void *buffer, int64_t nr_bytes) override;
 	void Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override;
+	void WriteHeld(FileHandle &handle, data_ptr_t buffer, idx_t nr_bytes, idx_t location, uint32_t crc32c,
+	               unique_ptr<FileWriteHold> hold) override;
 	void FileSync(FileHandle &handle) override;
 
 	void RemoveFile(const string &filename, optional_ptr<FileOpener> opener) override;
 	virtual bool TryRemoveFile(const string &filename, optional_ptr<FileOpener> opener) override;
 	void RemoveFiles(const vector<string> &filenames, optional_ptr<FileOpener> opener = nullptr) override;
 	void RemoveDirectory(const string &directory, optional_ptr<FileOpener> opener = nullptr) override;
+	//! A client for the blob at [path], made from the secret as it is now
+	Azure::Storage::Blobs::BlockBlobClient ConnectBlob(DatabaseInstance &db, const string &path);
 
 public:
 	static const string SCHEME;
@@ -119,7 +148,11 @@ protected:
 	unique_ptr<AzureFileHandle> CreateHandle(const OpenFileInfo &info, FileOpenFlags flags,
 	                                         optional_ptr<FileOpener> opener) override;
 
-	void ReadRange(AzureFileHandle &handle, idx_t file_offset, char *buffer_out, idx_t buffer_out_len) override;
+	void ReadRange(AzureFileHandle &handle, idx_t file_offset, std::span<const FileReadTarget> targets,
+	               optional_ptr<FileReadProgress> progress) override;
+
+private:
+	void WriteAt(FileHandle &handle, const_data_ptr_t data, idx_t size, idx_t location, unique_ptr<FileWriteHold> hold);
 };
 
 } // namespace duckdb
