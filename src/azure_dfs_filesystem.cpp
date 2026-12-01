@@ -506,7 +506,7 @@ int64_t AzureDfsStorageFileSystem::Write(FileHandle &handle, void *buffer, int64
 void AzureDfsStorageFileSystem::Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) {
 	D_ASSERT(nr_bytes >= 0);
 	auto &afh = handle.Cast<AzureDfsStorageFileHandle>();
-	D_ASSERT(afh.file_offset + nr_bytes > afh.file_offset); // no overflow
+	D_ASSERT(afh.file_offset + nr_bytes >= afh.file_offset); // no overflow
 
 	if (!(afh.flags.OpenForWriting() || afh.flags.OpenForAppending())) {
 		throw InternalException("Write called on file opened in read mode");
