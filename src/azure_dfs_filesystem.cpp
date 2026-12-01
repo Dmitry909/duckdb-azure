@@ -227,29 +227,58 @@ bool AzureDfsStorageFileSystem::CanHandleFile(const string &fpath) {
 	return IsDfsScheme(fpath);
 }
 
-bool AzureDfsStorageFileSystem::DirectoryExists(Context &context, const string &dirname) {
-	// Not OpenFile: a trailing '/' on the handle's path would make LoadRemoteFileInfo report a file as a directory,
-	// so only the secret lookup uses '<dir>/'
-	auto handle = CreateHandle(OpenFileInfo(dirname), FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS, context,
-	                           AsDirectoryPath(dirname));
-	if (!handle) {
-		return false;
+FileExistence AzureDfsStorageFileSystem::TryDirectoryExists(Context &context, const string &dirname,
+                                                            optional_ptr<ErrorData> error) {
+	try {
+		if (ParseUrl(dirname).path.empty()) {
+			return FileExistence::EXISTS;
+		}
+		// Not OpenFile: a trailing '/' on the handle's path would make LoadRemoteFileInfo report a file as a directory,
+		// so only the secret lookup uses '<dir>/'
+		auto handle = CreateHandle(OpenFileInfo(dirname), FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS, context,
+		                           AsDirectoryPath(dirname));
+		if (!handle) {
+			return FileExistence::MISSING;
+		}
+		handle->TryAddLogger(context);
+		DUCKDB_LOG_FILE_SYSTEM_OPEN((*handle));
+		return handle->GetType() == FileType::FILE_TYPE_DIR ? FileExistence::EXISTS : FileExistence::MISSING;
+	} catch (std::exception &ex) {
+		return ClassifyExistenceFailure(ex, error);
 	}
-	handle->TryAddLogger(context);
-	DUCKDB_LOG_FILE_SYSTEM_OPEN((*handle));
-	return handle->GetType() == FileType::FILE_TYPE_DIR;
 }
 
 void AzureDfsStorageFileSystem::CreateDirectory(Context &context, const string &dirname) {
-	auto dir_url = ParseUrl(dirname);
-	auto storage_context = GetOrCreateStorageContext(context, AsDirectoryPath(dirname), dir_url);
-	auto file_system_client = storage_context->As<AzureDfsContextState>().GetDfsFileSystemClient(dir_url.container);
-	file_system_client.GetDirectoryClient(dir_url.path).Create();
+	CreateDirectoryExtended(context, dirname, {CreateDirectoryMode::SINGLE});
 }
 
-bool AzureDfsStorageFileSystem::FileExists(Context &context, const string &filename) {
-	auto handle = OpenFile(context, filename, FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS);
-	return handle && handle->Cast<AzureDfsStorageFileHandle>().GetType() == FileType::FILE_TYPE_REGULAR;
+bool AzureDfsStorageFileSystem::CreateDirectoryExtended(Context &context, const string &dirname,
+                                                        const CreateDirectoryOptions &options) {
+	auto dir_url = ParseUrl(dirname);
+	if (dir_url.path.empty()) {
+		return false;
+	}
+	auto storage_context = GetOrCreateStorageContext(context, AsDirectoryPath(dirname), dir_url);
+	auto file_system_client = storage_context->As<AzureDfsContextState>().GetDfsFileSystemClient(dir_url.container);
+	try {
+		return file_system_client.GetDirectoryClient(dir_url.path).CreateIfNotExists().Value.Created;
+	} catch (const Azure::Storage::StorageException &e) {
+		throw IOException({{"status_code", std::to_string(int(e.StatusCode))}},
+		                  "AzureDfsStorageFileSystem creating directory '%s' failed with %s Reason Phrase: %s", dirname,
+		                  e.ErrorCode, e.ReasonPhrase);
+	}
+}
+
+FileExistence AzureDfsStorageFileSystem::TryFileExists(Context &context, const string &filename,
+                                                       optional_ptr<ErrorData> error) {
+	try {
+		auto handle = OpenFile(context, filename, FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS);
+		const bool is_file =
+		    handle && handle->Cast<AzureDfsStorageFileHandle>().GetType() == FileType::FILE_TYPE_REGULAR;
+		return is_file ? FileExistence::EXISTS : FileExistence::MISSING;
+	} catch (std::exception &ex) {
+		return ClassifyExistenceFailure(ex, error);
+	}
 }
 
 void AzureDfsStorageFileSystem::RemoveFile(Context &context, const string &filename) {
@@ -271,6 +300,18 @@ bool AzureDfsStorageFileSystem::TryRemoveFile(Context &context, const string &fi
 	auto file_system_client = storage_context->As<AzureDfsContextState>().GetDfsFileSystemClient(url.container);
 	auto file_client = file_system_client.GetFileClient(url.path);
 	return file_client.DeleteIfExists().Value.Deleted;
+}
+
+void AzureDfsStorageFileSystem::RemoveDirectory(Context &context, const string &directory) {
+	auto url = ParseUrl(directory);
+	auto storage_context = GetOrCreateStorageContext(context, AsDirectoryPath(directory), url);
+	auto file_system_client = storage_context->As<AzureDfsContextState>().GetDfsFileSystemClient(url.container);
+	try {
+		file_system_client.GetDirectoryClient(url.path).DeleteRecursiveIfExists();
+	} catch (Azure::Storage::StorageException &e) {
+		throw IOException("AzureDfsStorageFileSystem removal of directory %s failed with %s Reason Phrase: %s",
+		                  directory, e.ErrorCode, e.ReasonPhrase);
+	}
 }
 
 vector<OpenFileInfo> AzureDfsStorageFileSystem::Glob(Context &context, const string &path) {
@@ -304,7 +345,12 @@ vector<OpenFileInfo> AzureDfsStorageFileSystem::Glob(Context &context, const str
 		pattern_index++;
 	}
 	vector<OpenFileInfo> result;
-	Walk(dfs_filesystem_client, shared_path, pattern_splits, pattern_index, result);
+	try {
+		Walk(dfs_filesystem_client, shared_path, pattern_splits, pattern_index, result);
+	} catch (const Azure::Storage::StorageException &e) {
+		throw IOException("AzureDfsStorageFileSystem Read to %s failed with %s Reason Phrase: %s", path, e.ErrorCode,
+		                  e.ReasonPhrase);
+	}
 
 	if (!result.empty()) {
 		// the results keep the form of the pattern, <container>@<account>.<endpoint>/ or
@@ -319,7 +365,8 @@ vector<OpenFileInfo> AzureDfsStorageFileSystem::Glob(Context &context, const str
 }
 
 bool AzureDfsStorageFileSystem::ListFilesExtended(Context &context, const string &path_in,
-                                                  const std::function<void(OpenFileInfo &info)> &callback) {
+                                                  const std::function<void(OpenFileInfo &info)> &callback,
+                                                  const ListFilesOptions &listing) {
 	if (path_in.find('*') != string::npos) {
 		throw InvalidInputException("ListFiles does not support globs");
 	}
@@ -330,31 +377,45 @@ bool AzureDfsStorageFileSystem::ListFilesExtended(Context &context, const string
 
 	auto child_strip_len = url.path.size() + (StringUtil::EndsWith(url.path, "/") ? 0 : 1);
 	bool rv = false;
-	for (auto page = dir_client.ListPaths(false); page.HasPage(); page.MoveToNextPage()) {
-		for (auto &child : page.Paths) {
-			rv = true;
-			// Strangely, the DataLake API returns whole path, where the Blob API (correctly?)
-			// only returns the child name without prefix.
-			OpenFileInfo info(child.Name.substr(child_strip_len));
-			info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
-			auto &options = info.extended_info->options;
-			Value file_type(child.IsDirectory ? "directory" : "file");
-			options.emplace("type", std::move(file_type));
-			options.emplace("file_size", Value::BIGINT(UnsafeNumericCast<int64_t>(child.FileSize)));
-			options.emplace("last_modified", Value::TIMESTAMP(ToTimestamp(child.LastModified)));
-			if (!child.IsDirectory) {
-				auto etag = StripETagQuotes(child.ETag);
-				if (!etag.empty()) {
-					options.emplace("etag", Value(std::move(etag)));
+	try {
+		for (auto page = dir_client.ListPaths(listing.recursive); page.HasPage(); page.MoveToNextPage()) {
+			for (auto &child : page.Paths) {
+				if (listing.recursive && child.IsDirectory) {
+					continue;
 				}
-			}
+				rv = true;
+				// Strangely, the DataLake API returns whole path, where the Blob API (correctly?)
+				// only returns the child name without prefix.
+				OpenFileInfo info(child.Name.substr(child_strip_len));
+				info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
+				auto &options = info.extended_info->options;
+				Value file_type(child.IsDirectory ? "directory" : "file");
+				options.emplace("type", std::move(file_type));
+				// a 0 can be a contentLength the listing omitted (see Walk)
+				if (child.FileSize > 0) {
+					options.emplace("file_size", Value::BIGINT(UnsafeNumericCast<int64_t>(child.FileSize)));
+				}
+				options.emplace("last_modified", Value::TIMESTAMP(ToTimestamp(child.LastModified)));
+				if (!child.IsDirectory) {
+					auto etag = StripETagQuotes(child.ETag);
+					if (!etag.empty()) {
+						options.emplace("etag", Value(std::move(etag)));
+					}
+				}
 
-			// NOTE: there's a LOT of metadata available, and tags, etc. -- see
-			// https://github.com/Azure/azure-sdk-for-cpp/blob/main/sdk/storage/azure-storage-blobs/inc/azure/storage/blobs/rest_client.hpp#L1134
-			// (struct BlobItemDetails) and
-			// https://learn.microsoft.com/en-us/rest/api/storageservices/list-blobs
-			callback(info);
+				// NOTE: there's a LOT of metadata available, and tags, etc. -- see
+				// https://github.com/Azure/azure-sdk-for-cpp/blob/main/sdk/storage/azure-storage-blobs/inc/azure/storage/blobs/rest_client.hpp#L1134
+				// (struct BlobItemDetails) and
+				// https://learn.microsoft.com/en-us/rest/api/storageservices/list-blobs
+				callback(info);
+			}
 		}
+	} catch (const Azure::Storage::StorageException &e) {
+		if (e.ErrorCode == "PathNotFound" || e.ErrorCode == "FilesystemNotFound") {
+			return rv;
+		}
+		throw IOException("AzureDfsStorageFileSystem listing of '%s' failed with %s Reason Phrase: %s", path_in,
+		                  e.ErrorCode, e.ReasonPhrase);
 	}
 	return rv;
 }
@@ -493,7 +554,7 @@ int64_t AzureDfsStorageFileSystem::Write(FileHandle &handle, void *buffer, int64
 void AzureDfsStorageFileSystem::Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) {
 	D_ASSERT(nr_bytes >= 0);
 	auto &afh = handle.Cast<AzureDfsStorageFileHandle>();
-	D_ASSERT(afh.file_offset + nr_bytes > afh.file_offset); // no overflow
+	D_ASSERT(afh.file_offset + nr_bytes >= afh.file_offset); // no overflow
 
 	if (!(afh.flags.OpenForWriting() || afh.flags.OpenForAppending())) {
 		throw InternalException("Write called on file opened in read mode");
