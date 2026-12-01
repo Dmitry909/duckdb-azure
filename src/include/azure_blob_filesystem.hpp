@@ -95,7 +95,7 @@ class AzureBlobStorageFileSystem : public AzureStorageFileSystem {
 public:
 	vector<OpenFileInfo> Glob(const string &path, FileOpener *opener = nullptr) override;
 	bool ListFilesExtended(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
-	                       optional_ptr<FileOpener> opener) override;
+	                       optional_ptr<FileOpener> opener, const ListFilesOptions &options) override;
 
 	bool SupportsListFilesExtended() const override {
 		return true;
@@ -104,9 +104,14 @@ public:
 	// FS methods
 	bool CanHandleFile(const string &fpath) override;
 	void CreateDirectory(const string &directory, optional_ptr<FileOpener> opener = nullptr) override {
+		CreateDirectoryExtended(directory, {CreateDirectoryMode::SINGLE}, opener);
 	}
-	bool DirectoryExists(const string &dirname, optional_ptr<FileOpener> opener) override;
-	bool FileExists(const string &filename, optional_ptr<FileOpener> opener = nullptr) override;
+	bool CreateDirectoryExtended(const string &directory, const CreateDirectoryOptions &options,
+	                             optional_ptr<FileOpener> opener = nullptr) override;
+	FileExistence TryDirectoryExists(const string &dirname, optional_ptr<FileOpener> opener,
+	                                 optional_ptr<ErrorData> error) override;
+	FileExistence TryFileExists(const string &filename, optional_ptr<FileOpener> opener = nullptr,
+	                            optional_ptr<ErrorData> error = nullptr) override;
 	string GetName() const override {
 		return "AzureBlobStorageFileSystem";
 	}
@@ -121,6 +126,8 @@ public:
 
 	void RemoveFile(const string &filename, optional_ptr<FileOpener> opener) override;
 	virtual bool TryRemoveFile(const string &filename, optional_ptr<FileOpener> opener) override;
+	void RemoveFiles(const vector<string> &filenames, optional_ptr<FileOpener> opener = nullptr) override;
+	void RemoveDirectory(const string &directory, optional_ptr<FileOpener> opener = nullptr) override;
 	//! A client for the blob at [path], made from the secret as it is now
 	Azure::Storage::Blobs::BlockBlobClient ConnectBlob(DatabaseInstance &db, const string &path);
 
