@@ -200,24 +200,54 @@ bool AzureDfsStorageFileSystem::CanHandleFile(const string &fpath) {
 	return IsDfsScheme(fpath);
 }
 
-bool AzureDfsStorageFileSystem::DirectoryExists(const string &dirname, optional_ptr<FileOpener> opener) {
-	auto handle = OpenFile(dirname, FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS, opener);
-	return handle && handle->Cast<AzureDfsStorageFileHandle>().GetType() == FileType::FILE_TYPE_DIR;
+FileExistence AzureDfsStorageFileSystem::TryDirectoryExists(const string &dirname, optional_ptr<FileOpener> opener,
+                                                            optional_ptr<ErrorData> error) {
+	try {
+		if (ParseUrl(dirname).path.empty()) {
+			return FileExistence::EXISTS;
+		}
+		auto handle = OpenFile(dirname, FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS, opener);
+		const bool is_dir = handle && handle->Cast<AzureDfsStorageFileHandle>().GetType() == FileType::FILE_TYPE_DIR;
+		return is_dir ? FileExistence::EXISTS : FileExistence::MISSING;
+	} catch (std::exception &ex) {
+		return ClassifyExistenceFailure(ex, error);
+	}
 }
 
 void AzureDfsStorageFileSystem::CreateDirectory(const string &dirname, optional_ptr<FileOpener> opener) {
+	CreateDirectoryExtended(dirname, {CreateDirectoryMode::SINGLE}, opener);
+}
+
+bool AzureDfsStorageFileSystem::CreateDirectoryExtended(const string &dirname, const CreateDirectoryOptions &options,
+                                                        optional_ptr<FileOpener> opener) {
 	if (!opener) {
 		throw InternalException("Unsupported(INTERNAL): cannot create an Azure directory without FileOpener");
 	}
 	auto dir_url = ParseUrl(dirname);
+	if (dir_url.path.empty()) {
+		return false;
+	}
 	auto storage_context = GetOrCreateStorageContext(opener, dirname, dir_url);
 	auto file_system_client = storage_context->As<AzureDfsContextState>().GetDfsFileSystemClient(dir_url.container);
-	file_system_client.GetDirectoryClient(dir_url.path).Create();
+	try {
+		return file_system_client.GetDirectoryClient(dir_url.path).CreateIfNotExists().Value.Created;
+	} catch (const Azure::Storage::StorageException &e) {
+		throw IOException({{"status_code", std::to_string(int(e.StatusCode))}},
+		                  "AzureDfsStorageFileSystem creating directory '%s' failed with %s Reason Phrase: %s", dirname,
+		                  e.ErrorCode, e.ReasonPhrase);
+	}
 }
 
-bool AzureDfsStorageFileSystem::FileExists(const string &filename, optional_ptr<FileOpener> opener) {
-	auto handle = OpenFile(filename, FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS, opener);
-	return handle && handle->Cast<AzureDfsStorageFileHandle>().GetType() == FileType::FILE_TYPE_REGULAR;
+FileExistence AzureDfsStorageFileSystem::TryFileExists(const string &filename, optional_ptr<FileOpener> opener,
+                                                       optional_ptr<ErrorData> error) {
+	try {
+		auto handle = OpenFile(filename, FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS, opener);
+		const bool is_file =
+		    handle && handle->Cast<AzureDfsStorageFileHandle>().GetType() == FileType::FILE_TYPE_REGULAR;
+		return is_file ? FileExistence::EXISTS : FileExistence::MISSING;
+	} catch (std::exception &ex) {
+		return ClassifyExistenceFailure(ex, error);
+	}
 }
 
 void AzureDfsStorageFileSystem::RemoveFile(const string &filename, optional_ptr<FileOpener> opener) {
@@ -239,6 +269,18 @@ bool AzureDfsStorageFileSystem::TryRemoveFile(const string &filename, optional_p
 	auto file_system_client = storage_context->As<AzureDfsContextState>().GetDfsFileSystemClient(url.container);
 	auto file_client = file_system_client.GetFileClient(url.path);
 	return file_client.DeleteIfExists().Value.Deleted;
+}
+
+void AzureDfsStorageFileSystem::RemoveDirectory(const string &directory, optional_ptr<FileOpener> opener) {
+	auto url = ParseUrl(directory);
+	auto storage_context = GetOrCreateStorageContext(opener, directory, url);
+	auto file_system_client = storage_context->As<AzureDfsContextState>().GetDfsFileSystemClient(url.container);
+	try {
+		file_system_client.GetDirectoryClient(url.path).DeleteRecursiveIfExists();
+	} catch (Azure::Storage::StorageException &e) {
+		throw IOException("AzureDfsStorageFileSystem removal of directory %s failed with %s Reason Phrase: %s",
+		                  directory, e.ErrorCode, e.ReasonPhrase);
+	}
 }
 
 vector<OpenFileInfo> AzureDfsStorageFileSystem::Glob(const string &path, FileOpener *opener) {
@@ -291,7 +333,7 @@ vector<OpenFileInfo> AzureDfsStorageFileSystem::Glob(const string &path, FileOpe
 
 bool AzureDfsStorageFileSystem::ListFilesExtended(const string &path_in,
                                                   const std::function<void(OpenFileInfo &info)> &callback,
-                                                  optional_ptr<FileOpener> opener) {
+                                                  optional_ptr<FileOpener> opener, const ListFilesOptions &listing) {
 	if (path_in.find('*') != string::npos) {
 		throw InvalidInputException("ListFiles does not support globs");
 	}
@@ -303,8 +345,11 @@ bool AzureDfsStorageFileSystem::ListFilesExtended(const string &path_in,
 
 	auto child_strip_len = url.path.size() + (StringUtil::EndsWith(url.path, "/") ? 0 : 1);
 	bool rv = false;
-	for (auto page = dir_client.ListPaths(false); page.HasPage(); page.MoveToNextPage()) {
+	for (auto page = dir_client.ListPaths(listing.recursive); page.HasPage(); page.MoveToNextPage()) {
 		for (auto &child : page.Paths) {
+			if (listing.recursive && child.IsDirectory) {
+				continue;
+			}
 			rv = true;
 			// Strangely, the DataLake API returns whole path, where the Blob API (correctly?)
 			// only returns the child name without prefix.
@@ -442,7 +487,7 @@ int64_t AzureDfsStorageFileSystem::Write(FileHandle &handle, void *buffer, int64
 void AzureDfsStorageFileSystem::Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) {
 	D_ASSERT(nr_bytes >= 0);
 	auto &afh = handle.Cast<AzureDfsStorageFileHandle>();
-	D_ASSERT(afh.file_offset + nr_bytes > afh.file_offset); // no overflow
+	D_ASSERT(afh.file_offset + nr_bytes >= afh.file_offset); // no overflow
 
 	if (!(afh.flags.OpenForWriting() || afh.flags.OpenForAppending())) {
 		throw InternalException("Write called on file opened in read mode");

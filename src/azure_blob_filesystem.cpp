@@ -9,6 +9,8 @@
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/common/types/uuid.hpp"
+#include "duckdb/common/unordered_map.hpp"
 #include "duckdb/function/scalar/string_common.hpp"
 #include "duckdb/logging/file_system_logger.hpp"
 #include "duckdb/logging/log_manager.hpp"
@@ -21,6 +23,7 @@
 #include <azure/core/base64.hpp>
 #include <azure/core/io/body_stream.hpp>
 #include <azure/storage/blobs.hpp>
+#include <azure/storage/blobs/blob_batch.hpp>
 #include <azure/storage/blobs/blob_options.hpp>
 
 #include <cstdlib>
@@ -62,6 +65,102 @@ static bool Match(vector<string>::const_iterator key, vector<string>::const_iter
 		pattern++;
 	}
 	return key == key_end && pattern == pattern_end;
+}
+
+static void ForEachBlob(const Azure::Storage::Blobs::BlobContainerClient &container, const string &path,
+                        const string &prefix,
+                        const std::function<void(Azure::Storage::Blobs::Models::BlobItem &blob)> &callback) {
+	Azure::Storage::Blobs::ListBlobsOptions options;
+	options.Prefix = prefix;
+	try {
+		for (auto page = container.ListBlobs(options); page.HasPage(); page.MoveToNextPage()) {
+			for (auto &blob : page.Blobs) {
+				callback(blob);
+			}
+		}
+	} catch (const Azure::Storage::StorageException &e) {
+		throw IOException("AzureBlobStorageFileSystem listing of '%s' failed with %s Reason Phrase: %s", path,
+		                  e.ErrorCode, e.ReasonPhrase);
+	}
+}
+
+static bool ListBlob(const Azure::Storage::Blobs::Models::BlobItem &blob, idx_t prefix_size,
+                     const std::function<void(OpenFileInfo &info)> &callback) {
+	OpenFileInfo info(blob.Name.substr(prefix_size));
+	if (info.path.empty() || info.path.back() == '/') {
+		return false;
+	}
+	info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
+	auto &options = info.extended_info->options;
+	options.emplace("type", Value("file"));
+	options.emplace("file_size", Value::BIGINT(blob.BlobSize));
+	options.emplace("last_modified", Value::TIMESTAMP(AzureStorageFileSystem::ToTimestamp(blob.Details.LastModified)));
+	auto etag = AzureStorageFileSystem::StripETagQuotes(blob.Details.ETag.ToString());
+	if (!etag.empty()) {
+		options.emplace("etag", Value(std::move(etag)));
+	}
+	callback(info);
+	return true;
+}
+
+static void DeleteBlobs(const Azure::Storage::Blobs::BlobContainerClient &container, const vector<string> &names) {
+	static constexpr idx_t MAX_BATCH_SIZE = 256;
+	for (idx_t begin = 0; begin < names.size(); begin += MAX_BATCH_SIZE) {
+		const auto end = MinValue<idx_t>(begin + MAX_BATCH_SIZE, names.size());
+		auto batch = container.CreateBatch();
+		vector<Azure::Storage::DeferredResponse<Azure::Storage::Blobs::Models::DeleteBlobResult>> deletes;
+		deletes.reserve(end - begin);
+		for (idx_t i = begin; i < end; i++) {
+			deletes.push_back(batch.DeleteBlob(names[i]));
+		}
+		try {
+			container.SubmitBatch(batch);
+			for (auto &deleted : deletes) {
+				try {
+					deleted.GetResponse();
+				} catch (const Azure::Storage::StorageException &e) {
+					if (e.StatusCode != Azure::Core::Http::HttpStatusCode::NotFound) {
+						throw;
+					}
+				}
+			}
+		} catch (const Azure::Storage::StorageException &e) {
+			throw IOException("AzureBlobStorageFileSystem delete of %llu blobs in '%s' failed with %s Reason "
+			                  "Phrase: %s",
+			                  end - begin, container.GetUrl(), e.ErrorCode, e.ReasonPhrase);
+		}
+	}
+}
+
+static string DirectoryPrefix(const string &directory) {
+	return !directory.empty() && directory.back() == '/' ? directory : directory + '/';
+}
+
+static constexpr const char *CREATE_ID_METADATA = "duckdb_create_id";
+
+static bool TryCreateEmptyBlob(const Azure::Storage::Blobs::BlockBlobClient &blob) {
+	const auto create_id = UUID::ToString(UUID::GenerateRandomUUID());
+	Azure::Storage::Blobs::CommitBlockListOptions options;
+	options.AccessConditions.IfNoneMatch = Azure::ETag::Any();
+	options.Metadata.emplace(CREATE_ID_METADATA, create_id);
+	try {
+		blob.CommitBlockList({}, options);
+		return true;
+	} catch (const Azure::Storage::StorageException &e) {
+		if (e.ErrorCode != "BlobAlreadyExists" && e.ErrorCode != "ConditionNotMet") {
+			throw;
+		}
+	}
+	try {
+		auto properties = blob.GetProperties();
+		auto entry = properties.Value.Metadata.find(CREATE_ID_METADATA);
+		return entry != properties.Value.Metadata.end() && entry->second == create_id;
+	} catch (const Azure::Storage::StorageException &e) {
+		if (e.StatusCode != Azure::Core::Http::HttpStatusCode::NotFound) {
+			throw;
+		}
+		return false;
+	}
 }
 
 //////// AzureBlobContextState ////////
@@ -345,6 +444,9 @@ vector<OpenFileInfo> AzureBlobStorageFileSystem::Glob(const string &path, FileOp
 
 		// Ensure that the retrieved element match the expected pattern
 		for (const auto &key : res.Blobs) {
+			if (StringUtil::EndsWith(key.Name, "/")) {
+				continue;
+			}
 			vector<string> key_splits = StringUtil::Split(key.Name, "/");
 			bool is_match = Match(key_splits.begin(), key_splits.end(), pattern_splits.begin(), pattern_splits.end());
 
@@ -374,63 +476,44 @@ vector<OpenFileInfo> AzureBlobStorageFileSystem::Glob(const string &path, FileOp
 	return result;
 }
 
-// Caller beware -- this is always recursive, performance may be terrible.
 bool AzureBlobStorageFileSystem::ListFilesExtended(const string &path_in,
                                                    const std::function<void(OpenFileInfo &info)> &callback,
-                                                   optional_ptr<FileOpener> opener) {
+                                                   optional_ptr<FileOpener> opener, const ListFilesOptions &options) {
 	if (path_in.find('*') != string::npos) {
 		throw InvalidInputException("ListFiles does not support globs");
 	}
-	// Normalize: to end with '/' so it's a clear dir prefix
-	auto path = (!path_in.empty() && path_in.back() == '/') ? path_in : (path_in + '/');
+	auto path = DirectoryPrefix(path_in);
 	auto url = ParseUrl(path);
 	auto storage_context = GetOrCreateStorageContext(opener, path, url);
 	auto container = storage_context->As<AzureBlobContextState>().GetBlobContainerClient(url.container);
 
-	// NOTE: this code fakes dir listings by keeping a small cache of seen directories. Since blob store has no such
-	// concept, it's up to us to track and release them in the result. This plays a role in overwrite detection, so
-	// we do the work here.
-	set<string> seen_dirs;
-
 	bool rv = false;
-	const Azure::Storage::Blobs::ListBlobsOptions options = {/* .Prefix = */ url.path};
+	if (options.recursive) {
+		ForEachBlob(container, path, url.path, [&](Azure::Storage::Blobs::Models::BlobItem &blob) {
+			rv = ListBlob(blob, url.path.size(), callback) || rv;
+		});
+		return rv;
+	}
 	// NOTE: there's a LOT of metadata available, and tags, etc. -- see
 	// https://github.com/Azure/azure-sdk-for-cpp/blob/main/sdk/storage/azure-storage-blobs/inc/azure/storage/blobs/rest_client.hpp#L1134
 	// (struct BlobItemDetails) and
 	// https://learn.microsoft.com/en-us/rest/api/storageservices/list-blobs
-	for (auto page = container.ListBlobs(options); page.HasPage(); page.MoveToNextPage()) {
+	Azure::Storage::Blobs::ListBlobsOptions list_options;
+	list_options.Prefix = url.path;
+	for (auto page = container.ListBlobsByHierarchy("/", list_options); page.HasPage(); page.MoveToNextPage()) {
 		for (auto &blob : page.Blobs) {
-			// blob list returns _full paths_, so chop off the prefix first
-			auto child = blob.Name.substr(url.path.size());
-			// file case
-			auto slash_pos = child.find('/');
-			if (slash_pos == string::npos) {
-				rv = true;
-				OpenFileInfo info(child);
-				info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
-				auto &options = info.extended_info->options;
-				options.emplace("type", Value("file"));
-				options.emplace("file_size", Value::BIGINT(blob.BlobSize));
-				options.emplace("last_modified", Value::TIMESTAMP(ToTimestamp(blob.Details.LastModified)));
-				auto etag = StripETagQuotes(blob.Details.ETag.ToString());
-				if (!etag.empty()) {
-					options.emplace("etag", Value(std::move(etag)));
-				}
-				callback(info);
-			} else {
-				// chop off slash + tail, take the remainder and treat as directory, caching it in seen to avoid repeat.
-				auto dir = child.substr(0, slash_pos);
-				if (seen_dirs.find(dir) == seen_dirs.end()) {
-					rv = true;
-					seen_dirs.insert(dir);
-					OpenFileInfo info(dir);
-					info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
-					auto &options = info.extended_info->options;
-					options.emplace("type", Value("directory"));
-					options.emplace("last_modified", Value::TIMESTAMP(ToTimestamp(blob.Details.LastModified)));
-					callback(info);
-				}
+			rv = ListBlob(blob, url.path.size(), callback) || rv;
+		}
+		for (auto &prefix : page.BlobPrefixes) {
+			OpenFileInfo info(prefix.substr(url.path.size()));
+			StringUtil::RTrim(info.path, "/");
+			if (info.path.empty()) {
+				continue;
 			}
+			rv = true;
+			info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
+			info.extended_info->options.emplace("type", Value("directory"));
+			callback(info);
 		}
 	}
 	return rv;
@@ -499,40 +582,70 @@ void AzureBlobStorageFileSystem::LoadRemoteFileInfo(AzureFileHandle &handle) {
 	}
 }
 
-bool AzureBlobStorageFileSystem::DirectoryExists(const string &dirname, optional_ptr<FileOpener> opener) {
-	// NOTE: existance of directory makes no sense in Blob -- since the concept isn't present.
-	// That said we fake it -- if glob(dir/*) returns anything at all, say it exists, otherwise not.
-	// If we want to, could add an option to behave in this, way, always return true or even always false.
-	// This mechanism of relying on dir/ is also frequently used to fake dirs in e.g. S3, so it's consistent
-	// with other common practice.
+bool AzureBlobStorageFileSystem::CreateDirectoryExtended(const string &directory, const CreateDirectoryOptions &options,
+                                                         optional_ptr<FileOpener> opener) {
+	const auto prefix = DirectoryPrefix(directory);
+	auto url = ParseUrl(prefix);
+	if (url.path.empty()) {
+		return false;
+	}
+	auto storage_context = GetOrCreateStorageContext(opener, prefix, url);
+	auto container = storage_context->As<AzureBlobContextState>().GetBlobContainerClient(url.container);
+	try {
+		return TryCreateEmptyBlob(container.GetBlockBlobClient(url.path));
+	} catch (const Azure::Storage::StorageException &e) {
+		throw IOException({{"status_code", std::to_string(int(e.StatusCode))}},
+		                  "AzureBlobStorageFileSystem creating directory '%s' failed with %s Reason Phrase: %s",
+		                  directory, e.ErrorCode, e.ReasonPhrase);
+	} catch (const Azure::Core::RequestFailedException &e) {
+		throw IOException("AzureBlobStorageFileSystem creating directory '%s' failed: %s", directory, e.what());
+	}
+}
+
+FileExistence AzureBlobStorageFileSystem::TryDirectoryExists(const string &dirname, optional_ptr<FileOpener> opener,
+                                                             optional_ptr<ErrorData> error) {
 	if (opener == nullptr) {
 		throw InternalException("Cannot do Azure storage directory test without FileOpener");
 	}
-	// auto handle = OpenFile(dirname, FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS, opener);
-	auto dir_slashed = dirname[dirname.length() - 1] == '/' ? dirname : (dirname + '/');
-	auto dir_url = ParseUrl(dir_slashed);
-	auto storage_context = GetOrCreateStorageContext(opener, dirname, dir_url);
-	auto container_client = storage_context->As<AzureBlobContextState>().GetBlobContainerClient(dir_url.container);
-
-	Azure::Storage::Blobs::ListBlobsOptions options;
-	options.Prefix = dir_url.path;
-	Azure::Storage::Blobs::ListBlobsPagedResponse res;
+	const auto prefix = DirectoryPrefix(dirname);
 	try {
-		res = container_client.ListBlobs(options);
+		auto url = ParseUrl(prefix);
+		if (url.path.empty()) {
+			return FileExistence::EXISTS;
+		}
+		auto storage_context = GetOrCreateStorageContext(opener, prefix, url);
+		auto container = storage_context->As<AzureBlobContextState>().GetBlobContainerClient(url.container);
+		try {
+			container.GetBlobClient(url.path).GetProperties();
+			return FileExistence::EXISTS;
+		} catch (const Azure::Storage::StorageException &e) {
+			if (e.StatusCode != Azure::Core::Http::HttpStatusCode::NotFound) {
+				throw;
+			}
+		}
+		Azure::Storage::Blobs::ListBlobsOptions options;
+		options.Prefix = url.path;
+		options.PageSizeHint = 1;
+		return container.ListBlobs(options).Blobs.empty() ? FileExistence::MISSING : FileExistence::EXISTS;
 	} catch (Azure::Storage::StorageException &e) {
-		throw IOException("AzureBlobStorageFileSystem Read to %s failed with %s Reason Phrase: %s", dir_slashed,
-		                  e.ErrorCode, e.ReasonPhrase);
+		return ClassifyExistenceFailure(
+		    IOException({{"status_code", std::to_string(int(e.StatusCode))}},
+		                "AzureBlobStorageFileSystem Read to %s failed with %s Reason Phrase: %s", prefix, e.ErrorCode,
+		                e.ReasonPhrase),
+		    error);
+	} catch (std::exception &ex) {
+		return ClassifyExistenceFailure(ex, error);
 	}
-	return !res.Blobs.empty();
 }
 
-bool AzureBlobStorageFileSystem::FileExists(const string &filename, optional_ptr<FileOpener> opener) {
-	auto handle = OpenFile(filename, FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS, opener);
-	if (handle != nullptr) {
-		auto &sfh = handle->Cast<AzureBlobStorageFileHandle>();
-		return sfh.length >= 0; // aka return true; -- avoid optimizers and shenanigans -- deref handle to be sure
+FileExistence AzureBlobStorageFileSystem::TryFileExists(const string &filename, optional_ptr<FileOpener> opener,
+                                                        optional_ptr<ErrorData> error) {
+	try {
+		auto handle = OpenFile(filename, FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS, opener);
+		return handle ? FileExistence::EXISTS : FileExistence::MISSING;
+	} catch (std::exception &ex) {
+		return ClassifyExistenceFailure(ex, error);
 	}
-	return false;
 }
 
 void AzureBlobStorageFileSystem::RemoveFile(const string &filename, optional_ptr<FileOpener> opener) {
@@ -554,6 +667,46 @@ bool AzureBlobStorageFileSystem::TryRemoveFile(const string &filename, optional_
 	auto container = storage_context->As<AzureBlobContextState>().GetBlobContainerClient(url.container);
 	auto blob_client = container.GetBlockBlobClient(url.path);
 	return blob_client.DeleteIfExists().Value.Deleted;
+}
+
+void AzureBlobStorageFileSystem::RemoveFiles(const vector<string> &filenames, optional_ptr<FileOpener> opener) {
+	struct ContainerBlobs {
+		//! The file the storage context of the container is resolved for
+		const string &filename;
+		AzureParsedUrl url;
+		vector<string> names;
+	};
+	unordered_map<string, ContainerBlobs> containers;
+	for (auto &filename : filenames) {
+		auto url = ParseUrl(filename);
+		string key;
+		if (!url.is_fully_qualified) {
+			auto secret = LookupSecret(opener, filename);
+			if (secret.HasMatch()) {
+				key = secret.GetSecret().GetName().GetIdentifierName();
+			}
+		}
+		key += '/' + url.storage_account_name + '.' + url.endpoint + '/' + url.container;
+		auto entry = containers.try_emplace(std::move(key), filename, url).first;
+		entry->second.names.push_back(url.path);
+	}
+	for (auto &entry : containers) {
+		auto &blobs = entry.second;
+		auto storage_context = GetOrCreateStorageContext(opener, blobs.filename, blobs.url);
+		DeleteBlobs(storage_context->As<AzureBlobContextState>().GetBlobContainerClient(blobs.url.container),
+		            blobs.names);
+	}
+}
+
+void AzureBlobStorageFileSystem::RemoveDirectory(const string &directory, optional_ptr<FileOpener> opener) {
+	vector<string> names;
+	const auto prefix = DirectoryPrefix(directory);
+	auto url = ParseUrl(prefix);
+	auto storage_context = GetOrCreateStorageContext(opener, prefix, url);
+	auto container = storage_context->As<AzureBlobContextState>().GetBlobContainerClient(url.container);
+	ForEachBlob(container, prefix, url.path,
+	            [&](Azure::Storage::Blobs::Models::BlobItem &blob) { names.push_back(std::move(blob.Name)); });
+	DeleteBlobs(container, names);
 }
 
 void AzureBlobStorageFileSystem::ReadRange(AzureFileHandle &handle, idx_t file_offset, char *buffer_out,
