@@ -193,6 +193,7 @@ protected:
 	                                                        const AzureParsedUrl &parsed_url);
 	virtual shared_ptr<AzureContextState> CreateStorageContext(Context &context, const string &path,
 	                                                           const AzureParsedUrl &parsed_url) = 0;
+	static string GetClientKey(Context &context, const string &path, const AzureParsedUrl &parsed_url);
 
 	// Loads the remote metadata, creating or truncating the file if the open flags ask for it. Returns false only
 	// when EXCLUSIVE_CREATE | NULL_IF_EXISTS is set and the file already exists (OpenFile then returns nullptr).
