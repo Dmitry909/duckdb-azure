@@ -122,6 +122,7 @@ bool AzureStorageFileSystem::LoadFileInfo(AzureFileHandle &handle) {
 			return false;
 		}
 		throw IOException(
+		    {{"status_code", std::to_string(int(e.StatusCode))}},
 		    "AzureStorageFileSystem open file '%s' failed with code '%s', Reason Phrase: '%s', Message: '%s'",
 		    handle.path, e.ErrorCode, e.ReasonPhrase, e.Message);
 	} catch (const IOException &e) {
@@ -317,6 +318,11 @@ static string GetContextCredentialKey(SecretMatch &secret_match) {
 	}
 	auto &secret = secret_match.GetSecret();
 	return secret_match.secret_entry->storage_mode + "." + secret.GetName() + "/" + secret.GetProvider();
+}
+
+string AzureStorageFileSystem::GetClientKey(Context &context, const string &path, const AzureParsedUrl &parsed_url) {
+	auto secret_match = LookupSecret(context, path);
+	return GetContextKeyPath(secret_match, parsed_url) + "#" + GetContextCredentialKey(secret_match);
 }
 
 static idx_t CountContextStates(RegisteredStateManager &registered_state) {

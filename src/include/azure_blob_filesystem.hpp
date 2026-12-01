@@ -95,7 +95,8 @@ class AzureBlobStorageFileSystem : public AzureStorageFileSystem {
 public:
 	vector<OpenFileInfo> Glob(Context &context, const string &path) override;
 	bool ListFilesExtended(Context &context, const string &directory,
-	                       const std::function<void(OpenFileInfo &info)> &callback) override;
+	                       const std::function<void(OpenFileInfo &info)> &callback,
+	                       const ListFilesOptions &options) override;
 
 	bool SupportsListFilesExtended() const override {
 		return true;
@@ -104,9 +105,13 @@ public:
 	// FS methods
 	bool CanHandleFile(const string &fpath) override;
 	void CreateDirectory(Context &context, const string &directory) override {
+		CreateDirectoryExtended(context, directory, {CreateDirectoryMode::SINGLE});
 	}
-	bool DirectoryExists(Context &context, const string &dirname) override;
-	bool FileExists(Context &context, const string &filename) override;
+	bool CreateDirectoryExtended(Context &context, const string &directory,
+	                             const CreateDirectoryOptions &options) override;
+	FileExistence TryDirectoryExists(Context &context, const string &dirname, optional_ptr<ErrorData> error) override;
+	FileExistence TryFileExists(Context &context, const string &filename,
+	                            optional_ptr<ErrorData> error = nullptr) override;
 	string GetName() const override {
 		return "AzureBlobStorageFileSystem";
 	}
@@ -121,6 +126,8 @@ public:
 
 	void RemoveFile(Context &context, const string &filename) override;
 	virtual bool TryRemoveFile(Context &context, const string &filename) override;
+	void RemoveFiles(Context &context, const vector<string> &filenames) override;
+	void RemoveDirectory(Context &context, const string &directory) override;
 	//! A client for the blob at [path], made from the secret as it is now
 	Azure::Storage::Blobs::BlockBlobClient ConnectBlob(DatabaseInstance &db, const string &path);
 
@@ -145,6 +152,8 @@ protected:
 
 private:
 	void WriteAt(FileHandle &handle, const_data_ptr_t data, idx_t size, idx_t location, unique_ptr<FileWriteHold> hold);
+	static bool TryCreateEmptyBlob(const Azure::Storage::Blobs::BlockBlobClient &blob, Azure::DateTime &last_modified,
+	                               Azure::ETag &etag);
 };
 
 } // namespace duckdb
