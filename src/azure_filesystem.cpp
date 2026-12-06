@@ -33,7 +33,7 @@ void AzureContextState::QueryEnd(ClientContext &context) {
 		return;
 	}
 	// Remove only this entry, not a newer one under the same key
-	auto &registered_state = *context.registered_state;
+	auto &registered_state = context.GetContext().GetRegisteredState();
 	if (registered_state.Get<AzureContextState>(cache_key).get() == this) {
 		registered_state.Remove(cache_key);
 	}
@@ -313,23 +313,23 @@ shared_ptr<AzureContextState> AzureStorageFileSystem::GetOrCreateStorageContext(
 	if (azure_context_caching && client_context) {
 		auto secret_match = LookupSecret(opener, path);
 		string key_path = GetContextKeyPath(secret_match, parsed_url);
-		auto &registered_state = client_context->registered_state;
+		auto &registered_state = client_context->GetContext().GetRegisteredState();
 
 		// Ok, now use account in key, or otherwise skip the cache
 		if (!key_path.empty()) {
 			// A client built for another secret (or none) on the same account must not serve this path
 			auto context_key = GetContextPrefix() + key_path + "#" + GetContextCredentialKey(secret_match);
-			auto result = registered_state->Get<AzureContextState>(context_key);
+			auto result = registered_state.Get<AzureContextState>(context_key);
 			if (result && result->IsValid()) {
 				return result;
 			}
 			result = CreateStorageContext(opener, path, parsed_url);
 			result->cache_key = context_key;
 			// Insert keeps an existing entry; an invalid one is normally removed at its query's end already
-			registered_state->Remove(context_key);
-			registered_state->Insert(context_key, result);
+			registered_state.Remove(context_key);
+			registered_state.Insert(context_key, result);
 			DUCKDB_LOG_DEBUG(*client_context, StringUtil::Format("azure context cache: %llu entries after adding %s",
-			                                                     CountContextStates(*registered_state), context_key));
+			                                                     CountContextStates(registered_state), context_key));
 			return result;
 		}
 	}

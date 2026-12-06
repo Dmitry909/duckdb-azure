@@ -14,7 +14,7 @@ void AzureHTTPState::Reset() {
 }
 
 shared_ptr<AzureHTTPState> AzureHTTPState::TryGetState(ClientContext &context) {
-	return context.registered_state->GetOrCreate<AzureHTTPState>("azure_http_state");
+	return context.GetContext().GetRegisteredState().GetOrCreate<AzureHTTPState>("azure_http_state");
 }
 
 shared_ptr<AzureHTTPState> AzureHTTPState::TryGetState(optional_ptr<FileOpener> opener) {

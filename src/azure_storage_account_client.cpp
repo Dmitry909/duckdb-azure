@@ -146,7 +146,7 @@ static T ToClientOptions(const Azure::Core::Http::Policies::TransportOptions &tr
 	}
 	if (http_logging_enabled) {
 		auto client_context = FileOpener::TryGetClientContext(opener);
-		if (client_context && client_context->logger) {
+		if (client_context && client_context->GetContext().GetLoggerPtr()) {
 			// Read redaction config options
 			std::unordered_set<std::string> redact_query_params;
 			std::unordered_set<std::string> redact_headers;
@@ -177,8 +177,9 @@ static T ToClientOptions(const Azure::Core::Http::Policies::TransportOptions &tr
 				}
 			}
 
-			options.PerRetryPolicies.emplace_back(new HttpLoggingPolicy(
-			    client_context->logger, std::move(redact_query_params), std::move(redact_headers)));
+			options.PerRetryPolicies.emplace_back(new HttpLoggingPolicy(client_context->GetContext().GetLoggerPtr(),
+			                                                            std::move(redact_query_params),
+			                                                            std::move(redact_headers)));
 		}
 	}
 	return options;
