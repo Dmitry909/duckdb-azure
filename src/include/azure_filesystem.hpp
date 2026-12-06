@@ -102,7 +102,7 @@ public:
 	const AzureOptions options;
 };
 
-class AzureStorageFileSystem : public FileSystem {
+class AzureStorageFileSystem : public BaseFileSystem {
 public:
 	// FS methods
 	duckdb::unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags flags,
