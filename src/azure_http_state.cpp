@@ -18,13 +18,8 @@ shared_ptr<AzureHTTPState> AzureHTTPState::TryGetState(ClientContext &context) {
 }
 
 shared_ptr<AzureHTTPState> AzureHTTPState::TryGetState(Context &context) {
-	return context.GetRegisteredState().GetOrCreate<AzureHTTPState>("azure_http_state");
-}
-
-shared_ptr<AzureHTTPState> AzureHTTPState::TryGetState(optional_ptr<FileOpener> opener) {
-	auto context = FileOpener::TryGetContext(opener);
-	if (context && context->IsClient()) {
-		return TryGetState(*context);
+	if (context.IsClient()) {
+		return context.GetRegisteredState().GetOrCreate<AzureHTTPState>("azure_http_state");
 	}
 	return nullptr;
 }
