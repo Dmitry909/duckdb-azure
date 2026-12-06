@@ -308,12 +308,12 @@ shared_ptr<AzureContextState> AzureStorageFileSystem::GetOrCreateStorageContext(
 	if (FileOpener::TryGetCurrentSetting(opener, "azure_context_caching", value)) {
 		azure_context_caching = value.GetValue<bool>();
 	}
-	auto client_context = FileOpener::TryGetClientContext(opener);
+	auto context = FileOpener::TryGetContext(opener);
 
-	if (azure_context_caching && client_context) {
+	if (azure_context_caching && context && context->IsClient()) {
 		auto secret_match = LookupSecret(opener, path);
 		string key_path = GetContextKeyPath(secret_match, parsed_url);
-		auto &registered_state = client_context->GetContext().GetRegisteredState();
+		auto &registered_state = context->GetRegisteredState();
 
 		// Ok, now use account in key, or otherwise skip the cache
 		if (!key_path.empty()) {
@@ -328,8 +328,8 @@ shared_ptr<AzureContextState> AzureStorageFileSystem::GetOrCreateStorageContext(
 			// Insert keeps an existing entry; an invalid one is normally removed at its query's end already
 			registered_state.Remove(context_key);
 			registered_state.Insert(context_key, result);
-			DUCKDB_LOG_DEBUG(*client_context, StringUtil::Format("azure context cache: %llu entries after adding %s",
-			                                                     CountContextStates(registered_state), context_key));
+			DUCKDB_LOG_DEBUG(*context, StringUtil::Format("azure context cache: %llu entries after adding %s",
+			                                              CountContextStates(registered_state), context_key));
 			return result;
 		}
 	}

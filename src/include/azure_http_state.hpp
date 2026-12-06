@@ -17,6 +17,7 @@ public:
 	void Reset();
 	//! Helper functions to get the HTTP state
 	static shared_ptr<AzureHTTPState> TryGetState(ClientContext &context);
+	static shared_ptr<AzureHTTPState> TryGetState(Context &context);
 	static shared_ptr<AzureHTTPState> TryGetState(optional_ptr<FileOpener> opener);
 
 	bool IsEmpty() {
